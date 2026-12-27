@@ -1,6 +1,6 @@
 # Staging small remote jobs on a RAM disk
 
-Size: full (it changes the path that ends in replacing files on another host). Review mode: `strict`.
+Approved by the owner on 2026-12-27, with 4 GB for the mini. Size: full (it changes the path that ends in replacing files on another host). Review mode: `strict`.
 
 ## Problem
 
