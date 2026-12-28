@@ -1266,7 +1266,8 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
             if let Err(e) = turn.make_disk(bytes) {
                 // This turn never asked the host about the job, so ADR 0007's marker still holds.
                 turn.keep_outage_marker =
-                    turn.back_to_the_queue(&format!("no RAM disk for {file_name}: {e}"));
+                    turn.back_to_the_queue(&file_name, &format!("no RAM disk ({e})"));
+                had_errors |= !turn.keep_outage_marker;
                 continue;
             }
             eprintln!("convertbar: staging {file_name} on a RAM disk of {bytes} bytes");
@@ -1284,7 +1285,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
                 if !matches!(pulled, Err(PullFailure::Gone | PullFailure::Killed))
                     && turn.disk_is_full()
                 {
-                    turn.back_to_the_queue(&format!("{file_name} filled its RAM disk"));
+                    had_errors |= !turn.back_to_the_queue(&file_name, "its RAM disk is full");
                     continue;
                 }
                 match pulled {
@@ -1554,7 +1555,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
         // Before anything judges the result, and whatever the exit code says: a result that a full
         // disk cut short must never be pushed over its original (ADR 0008).
         if let Some(turn) = turn.as_ref().filter(|t| t.disk_is_full()) {
-            had_errors |= !turn.back_to_the_queue(&format!("{file_name} filled its RAM disk"));
+            had_errors |= !turn.back_to_the_queue(&file_name, "its RAM disk is full");
             continue;
         }
 
@@ -2045,36 +2046,43 @@ impl RemoteTurn<'_> {
     }
 
     /// Puts the job back into the queue at its old place, for the SSD. No error and no hook: its
-    /// next turn starts again from the pull. False, and nothing changed, when a Cancel booked it
-    /// or the server is quitting, which leaves the row for recovery.
-    fn back_to_the_queue(&self, why: &str) -> bool {
+    /// next turn starts again from the pull. False when it did not go back: a Cancel booked it, or
+    /// the server is quitting and leaves the row for recovery, or the row could not be written.
+    fn back_to_the_queue(&self, file_name: &str, why: &str) -> bool {
         let converter = &self.ctx.converter;
         if converter.is_shutting_down() {
             return false;
         }
+        let requeued = self.ctx.db.lock().unwrap().execute(
+            "UPDATE jobs SET status = 'queued', started_at = NULL \
+             WHERE id = ?1 AND status IN ('encoding', 'paused')",
+            params![self.job_id],
+        );
+        match requeued {
+            Ok(0) => return false,
+            Ok(_) => {}
+            // Left `encoding`, nothing would run or cancel the row until the next start.
+            Err(e) => {
+                record_job_error(
+                    self.ctx,
+                    &self.job_id,
+                    file_name,
+                    &format!("Could not go back into the queue: {e}"),
+                    crate::failure_class::FailureClass::Environment,
+                );
+                return false;
+            }
+        }
+        eprintln!("convertbar: {file_name} runs again on the SSD: {why}");
         if let Some(ram) = &self.setup.ram {
             ram.use_ssd_for(&self.job_id);
         }
-        let requeued = self
-            .ctx
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE jobs SET status = 'queued', started_at = NULL \
-                 WHERE id = ?1 AND status IN ('encoding', 'paused')",
-                params![self.job_id],
-            )
-            .is_ok_and(|n| n > 0);
-        if requeued {
-            eprintln!("convertbar: {why}; the job runs again on the SSD");
-            *converter.current_job_id.lock().unwrap() = None;
-            self.ctx.events.emit_t(
-                "job-status-changed",
-                serde_json::json!({ "job_id": self.job_id, "status": "queued" }),
-            );
-        }
-        requeued
+        *converter.current_job_id.lock().unwrap() = None;
+        self.ctx.events.emit_t(
+            "job-status-changed",
+            serde_json::json!({ "job_id": self.job_id, "status": "queued" }),
+        );
+        true
     }
 }
 
@@ -8426,6 +8434,15 @@ HandBrake has exited.";
         process_queue(&world.ctx);
         assert_eq!(disk.calls()[0], "attach 17179869184");
 
+        // A size that is set, on a machine that can make no RAM disk.
+        let world = RemoteWorld::new("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        set_setting(&world.ctx.db, "remote_ram_disk_gb", "4");
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j1").0, "done");
+        assert_eq!(world.encoded_on(), ["ssd"]);
+
         // A local job never asks for one, whatever its size.
         let (world, disk) = RemoteWorld::with_ram_disk("smaller");
         let film = world.host_file("film.mkv", "the original, much larger", 0o644);
@@ -8659,6 +8676,27 @@ HandBrake has exited.";
             assert_eq!(world.pushes(), 1);
             assert!(world.sink.payloads("job-error").is_empty());
         }
+
+        // A row that cannot be put back is booked: left `encoding`, nothing would run or cancel it
+        // until the next start.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        disk.set(|d| d.attach_fails = true);
+        world
+            .ctx
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER stay BEFORE UPDATE OF status ON jobs WHEN NEW.status = 'queued'
+                 BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+            )
+            .unwrap();
+        process_queue(&world.ctx);
+        let (status, _, _, _, error) = world.row("j1");
+        assert_eq!(status, "error");
+        assert!(error.unwrap().contains("disk I/O error"));
 
         // Marked "SSD only", it then meets the low-disk stop like any other job, and keeps its
         // mark: with room again, it does not ask for a disk a second time.
