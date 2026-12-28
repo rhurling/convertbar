@@ -99,6 +99,14 @@ impl RamDisks {
         let _ = std::fs::remove_dir(&self.mount);
     }
 
+    /// Whether the disk has under 5 % free, or is not there to ask: a job must never go on with
+    /// what a full disk may have cut short.
+    pub fn is_full(&self, device: &str) -> bool {
+        self.tool
+            .space(device, &self.mount)
+            .is_none_or(|(free, total)| free.saturating_mul(100) < total.saturating_mul(5))
+    }
+
     /// Before the queue runs: removes the disk that a crashed or stopped server left mounted.
     pub fn remove_leftover(&self) {
         if let Some(device) = self.tool.mounted_at(&self.mount) {
