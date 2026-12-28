@@ -7,6 +7,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::SystemRamDisk;
+
 /// The folder inside staging a disk is mounted on. Only ever removed when empty.
 pub const MOUNT_DIR: &str = "ramdisk";
 

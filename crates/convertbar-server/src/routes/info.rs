@@ -30,6 +30,9 @@ pub struct AppInfo {
     /// `CONVERTBAR_REMOTE_ROOTS` as configured, never resolved: remote listings answer in paths
     /// as named (see `routes::fs`), so the two compare.
     pub remote_roots: Vec<convertbar_core::remote::RemoteRoot>,
+    /// The largest RAM disk for remote jobs, in GB; 0 where none can be made or no remote root
+    /// is configured. A larger `remote_ram_disk_gb` counts as this.
+    pub remote_ram_disk_max_gb: f64,
 }
 
 pub async fn get_app_info(State(state): State<ServerState>) -> Response {
@@ -59,6 +62,12 @@ pub async fn get_app_info(State(state): State<ServerState>) -> Response {
                 })
                 .collect(),
             remote_roots: state.config.remote_roots.clone(),
+            remote_ram_disk_max_gb: state
+                .ctx
+                .remote
+                .get()
+                .and_then(|setup| setup.ram.as_ref())
+                .map_or(0.0, |ram| ram.max_gb()),
         })
         .into_response()
     })

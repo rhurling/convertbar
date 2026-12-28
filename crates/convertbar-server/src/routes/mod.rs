@@ -795,7 +795,11 @@ pub(crate) mod tests {
         // The same share as a second root reached through a symlink, as a NAS share can be.
         let via = base.join("via");
         std::os::unix::fs::symlink(&share, &via).unwrap();
-        let setup = shim_setup(&base, &[("unraid", &s(&share)), ("unraid", &s(&via))]);
+        let mut setup = shim_setup(&base, &[("unraid", &s(&share)), ("unraid", &s(&via))]);
+        setup.ram = Some(convertbar_core::ramdisk::RamDisks::new(
+            Box::new(convertbar_core::ramdisk::testing::FakeRamDisk::default()),
+            &setup.staging,
+        ));
         let mut config = (*state.config).clone();
         config.remote_roots = setup.roots.clone();
         state.config = Arc::new(config);
@@ -827,6 +831,10 @@ pub(crate) mod tests {
             info["remote_roots"],
             json!([{"host": "unraid", "dir": s(&share)}, {"host": "unraid", "dir": s(&via)}])
         );
+        assert_eq!(info["remote_ram_disk_max_gb"], 16.0);
+        let without = api_router(test_state());
+        let (_, info) = request_json(without, "GET", "/api/info", None).await;
+        assert_eq!(info["remote_ram_disk_max_gb"], 0.0, "no remote roots");
 
         // A listing whose only (so last) entry is a directory.
         let (status, json) =
@@ -1204,6 +1212,31 @@ pub(crate) mod tests {
         let (status, json) = request_json(app, "GET", "/api/settings", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["preset"], "My Custom Preset");
+    }
+
+    #[tokio::test]
+    async fn the_ram_disk_size_is_a_number_of_gb_and_anything_else_is_off() {
+        let app = api_router(test_state());
+        let (_, json) = request_json(app.clone(), "GET", "/api/settings", None).await;
+        assert_eq!(json["remote_ram_disk_gb"], 0.0, "off by default");
+        for (value, read) in [
+            ("2.5", 2.5),
+            ("lots", 0.0),
+            ("4", 4.0),
+            ("-4", 0.0),
+            ("inf", 0.0),
+        ] {
+            let (status, _) = request_json(
+                app.clone(),
+                "PUT",
+                "/api/settings/remote_ram_disk_gb",
+                Some(json!({"value": value})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+            let (_, json) = request_json(app.clone(), "GET", "/api/settings", None).await;
+            assert_eq!(json["remote_ram_disk_gb"], read, "{value}");
+        }
     }
 
     #[tokio::test]
