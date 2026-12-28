@@ -53,3 +53,4 @@ disk. Both end done, and no disk is left.
 - Slice 2: done at 3be9620
 - Slice 3: done at a2a41b6
 - Slice 4: done at 400a68f
+- Slice 5: live run passed at 400a68f (a job that fits, one that fills its disk, a crash and restart); the screenshots of slice 4 are filed with the owner, because remote-guard refused the scratch server
