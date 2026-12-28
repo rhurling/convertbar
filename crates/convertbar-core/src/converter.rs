@@ -321,6 +321,12 @@ impl ConverterState {
     }
 }
 
+impl Default for ConverterState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Kill the active HandBrake child (resuming it first if SIGSTOP-paused, since a
 /// stopped process can't act on SIGTERM-class signals) and reap it, so quitting the
 /// app can't orphan an encoder that would keep burning CPU for hours. The partial
@@ -1449,7 +1455,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
                         Ok(0) => break,
                         Ok(n) => {
                             partial.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            while let Some(pos) = partial.find(|c: char| c == '\r' || c == '\n') {
+                            while let Some(pos) = partial.find(['\r', '\n']) {
                                 let line = partial[..pos].to_string();
                                 partial = partial[pos + 1..].to_string();
                                 if !line.is_empty() {
@@ -2617,10 +2623,7 @@ fn wait_for_active_child(converter: &ConverterState) -> std::io::Result<std::pro
                 }
                 None => {
                     // Child was already taken (e.g. by cancel), treat as failure
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "Process handle missing",
-                    ));
+                    return Err(std::io::Error::other("Process handle missing"));
                 }
             }
         }

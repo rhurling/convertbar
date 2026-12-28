@@ -136,7 +136,7 @@ impl PathMap {
                 Some((from.to_string(), to.to_string()))
             })
             .collect();
-        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.0.len()));
         PathMap(rules)
     }
 

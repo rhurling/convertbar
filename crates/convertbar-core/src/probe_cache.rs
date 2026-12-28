@@ -34,6 +34,7 @@ pub fn file_identity(path: &str) -> Option<FileIdentity> {
 /// Split `candidates` into cache hits and misses. A hit is `(path, media)` whose stored row
 /// matches BOTH the supplied size and mtime; everything else (no row, or a stale row) is a
 /// miss carrying the identity to re-probe and re-store.
+#[allow(clippy::type_complexity)]
 pub fn lookup_batch(
     conn: &Connection,
     candidates: &[(String, FileIdentity)],

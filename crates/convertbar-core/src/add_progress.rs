@@ -101,6 +101,7 @@ mod tests {
 
     #[test]
     fn finished_fires_even_on_early_return() {
+        #[allow(clippy::needless_return)]
         fn guarded(sink: Arc<dyn EventSink>, bail: bool) {
             let _op = AddOp::new(sink, String::new());
             if bail {

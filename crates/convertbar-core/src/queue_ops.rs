@@ -762,6 +762,7 @@ fn choose_output_path(
 /// The two path sets hold only rows on `host` (`None`: local rows), so a remote path never
 /// collides with an identical local path string. The fingerprints are path-independent and come
 /// from every row, local and remote alike.
+#[allow(clippy::type_complexity)]
 fn fetch_skip_sets(
     conn: &rusqlite::Connection,
     skip_already_converted: bool,
@@ -1489,7 +1490,7 @@ pub fn get_queue(ctx: &Ctx) -> Result<Vec<JobInfo>, String> {
         .map_err(|e| e.to_string())?;
 
     let jobs = stmt
-        .query_map([], |row| row_to_job(row))
+        .query_map([], row_to_job)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -1742,7 +1743,7 @@ fn get_history_inner(
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let result = stmt
-            .query_map(params![search_param, limit, offset], |row| row_to_job(row))
+            .query_map(params![search_param, limit, offset], row_to_job)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -1759,7 +1760,7 @@ fn get_history_inner(
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let result = stmt
-            .query_map(params![limit, offset], |row| row_to_job(row))
+            .query_map(params![limit, offset], row_to_job)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -1982,8 +1983,16 @@ mod tests {
         // re-queue and re-fail it on every single boot.
         let source = "/movies/clip.mp4".to_string();
 
-        let blocked =
-            add_files_to_db(&conn, &[source.clone()], "preset", "", "mp4", false, "keep").unwrap();
+        let blocked = add_files_to_db(
+            &conn,
+            std::slice::from_ref(&source),
+            "preset",
+            "",
+            "mp4",
+            false,
+            "keep",
+        )
+        .unwrap();
         assert!(
             blocked.added.is_empty(),
             "no in-place job may be queued under keep"
@@ -2859,7 +2868,7 @@ mod tests {
 
         let result = add_files_to_db(
             &conn,
-            &[src_str.clone()],
+            std::slice::from_ref(&src_str),
             "preset",
             "",
             "mp4",
