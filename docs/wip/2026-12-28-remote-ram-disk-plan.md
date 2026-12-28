@@ -48,3 +48,8 @@ disk. Both end done, and no disk is left.
 **Final review**
 
 ## Ledger
+- Slice 1: done at ec6c0ec
+- Checkpoint 1: BASE c8a407d, reviewed ec6c0ec, 3 findings, 2 fixed (the row that could not go back; CLAUDE.md, in /finish), 1 rejected (a device whose mount and removal both failed is not found after a restart: it holds no memory, and nothing proves that it is ours)
+- Slice 2: done at 3be9620
+- Slice 3: done at a2a41b6
+- Slice 4: done at 400a68f
