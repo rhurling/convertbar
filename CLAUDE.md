@@ -241,8 +241,9 @@ change here is most likely to break:
   new local-file site must do the same, or it destroys an unrelated local file of the same path.
   Dedupe and the name-taken check key on host + path.
 - **`RemoteTurn`'s drop ends every remote turn** however it ends: it clears `current_job_id`,
-  `finalizing_on`, the outage re-queue marker and the phase, and empties staging. It empties only
-  `source/` and `result/`: `CONVERTBAR_STAGING_DIR` may name a directory holding anything.
+  `finalizing_on`, the outage re-queue marker and the phase, removes its RAM disk, and empties
+  staging. It empties only `source/` and `result/`: `CONVERTBAR_STAGING_DIR` may name a directory
+  holding anything. The marker stays when no RAM disk could be made: that turn never asked the host.
 - **Cancel is refused while `finalizing_on` is set**, every done or no-encode booking writes only
   a row still `encoding`/`paused`, and a cancel lifts the persisted pause only when it booked a
   row. A failure of a job a Cancel already booked is the Cancel's (`pull_source` and the publish
@@ -258,6 +259,26 @@ change here is most likely to break:
 - The shim tests need GNU coreutils ≥ 9.5 and findutils (Homebrew's `gnubin` locally; CI
   installs them). `crates/convertbar-server/tests/live_remote_roots.rs` is the `#[ignore]`d live
   run against a real host (default `unraid`), in a scratch directory it removes.
+
+### RAM disk for small remote jobs (ADR 0008)
+
+`ramdisk.rs` has the rules, `ramdisk/macos.rs` runs the system tools behind `RamDiskTool`; tests
+use `FakeRamDisk`. Paths of a job come from `RemoteTurn::place()`, never from `setup.staging`.
+
+- **The full-disk check comes before anything reads the result**, whatever HandBrake's exit code
+  is, and before a failed pull is read as an outage. A disk whose free space nobody can tell counts
+  as full. Without that order a cut-short result with exit 0 wins the size comparison and replaces
+  the original.
+- **Remove by device, never by mount path**: macOS refuses the path form for a disk mounted this
+  way. Device names are used again, so `remove` acts only on a RAM disk mounted at our folder or
+  nowhere, and asks before each try.
+- **A quitting server leaves the disk mounted on purpose.** Ended between unmount and detach, it
+  would leave a disk that no later start can find. `boot` removes the one at the exact folder, after
+  the port is bound, so it is not the disk of a server that still runs.
+- **The disk is removed while the job is still current**, so a Cancel in that moment finds the job,
+  which can be `queued` again by then: `cancel_conversion` books a current remote row in that state.
+- `cargo test -p convertbar-core live_ram_disk -- --ignored` makes real disks, on a Mac only.
+  Never probe with a VideoToolbox preset: use an x264 one.
 
 ## Login Throttle and 401s
 
