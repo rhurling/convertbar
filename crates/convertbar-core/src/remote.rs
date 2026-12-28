@@ -22,13 +22,15 @@ pub struct RemoteRoot {
 }
 
 /// The server head's remote configuration, set once between construction and boot.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RemoteSetup {
     pub roots: Vec<RemoteRoot>,
     /// Local staging directory. Holds at most one job's source and result.
     pub staging: PathBuf,
     /// The ssh program: the system `ssh`, or the test shim.
     pub ssh: PathBuf,
+    /// The RAM disks small jobs are staged on; `None` where this machine can make none.
+    pub ram: Option<crate::ramdisk::RamDisks>,
 }
 
 impl RemoteSetup {
@@ -40,17 +42,6 @@ impl RemoteSetup {
         self.roots.iter().filter(move |r| r.host == host)
     }
 
-    /// Where a job's source is pulled to.
-    pub fn staged_source(&self, source_path: &str) -> PathBuf {
-        self.staging.join("source").join(basename(source_path))
-    }
-
-    /// Where a job's result is encoded to. A separate directory from the staged source: an
-    /// in-place job's result has the source's own name.
-    pub fn staged_result(&self, output_path: &str) -> PathBuf {
-        self.staging.join("result").join(basename(output_path))
-    }
-
     /// Empties staging. Best-effort. Only the two subdirectories ConvertBar writes are removed:
     /// `CONVERTBAR_STAGING_DIR` may name a directory that holds anything else.
     pub fn empty_staging(&self) {
@@ -58,6 +49,17 @@ impl RemoteSetup {
             let _ = std::fs::remove_dir_all(self.staging.join(sub));
         }
     }
+}
+
+/// Where a job's source is pulled to, under its turn's staging place.
+pub fn staged_source(place: &Path, source_path: &str) -> PathBuf {
+    place.join("source").join(basename(source_path))
+}
+
+/// Where a job's result is encoded to. A separate directory from the staged source: an
+/// in-place job's result has the source's own name.
+pub fn staged_result(place: &Path, output_path: &str) -> PathBuf {
+    place.join("result").join(basename(output_path))
 }
 
 fn basename(path: &str) -> String {
@@ -954,6 +956,7 @@ exec sh -c "$cmd"
                 .collect(),
             staging,
             ssh,
+            ram: None,
         }
     }
 

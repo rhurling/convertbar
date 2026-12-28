@@ -167,6 +167,7 @@ pub fn run() {
                 .on_tray_icon_event({
                     let has_error = has_error.clone();
                     move |tray_icon, event| {
+                        #[allow(clippy::single_match)]
                         match event {
                             TrayIconEvent::Click {
                                 button: MouseButton::Left,

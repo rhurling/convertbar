@@ -321,6 +321,12 @@ impl ConverterState {
     }
 }
 
+impl Default for ConverterState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Kill the active HandBrake child (resuming it first if SIGSTOP-paused, since a
 /// stopped process can't act on SIGTERM-class signals) and reap it, so quitting the
 /// app can't orphan an encoder that would keep burning CPU for hours. The partial
@@ -1019,6 +1025,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
         let handbrake_path_opt;
         let low_disk_min_gb;
         let encode_priority;
+        let ram_disk_gb;
         {
             let db = ctx.db.lock().unwrap();
             job = match get_next_job(&db) {
@@ -1033,6 +1040,9 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
             // Read per job, not once per queue run: "applies to the next encode" is the
             // documented semantics, and handbrake_path is already re-read the same way.
             encode_priority = crate::settings_ops::read_encode_priority(&db);
+            ram_disk_gb = crate::settings_ops::normalize_ram_disk_gb(
+                &read_setting_opt(&db, "remote_ram_disk_gb").unwrap_or_default(),
+            );
             // The job is flipped to 'encoding' below, AFTER the low-disk gate — a gated job
             // must stay 'queued' so the Resume button can retry it.
             //
@@ -1087,13 +1097,23 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
             continue;
         }
 
+        // Decided once, for the gate below and for the turn: the size of the RAM disk this job is
+        // staged on, or none for the SSD (ADR 0008).
+        let ram_disk = remote.as_ref().and_then(|(_, setup)| {
+            setup
+                .ram
+                .as_ref()?
+                .size_for(ram_disk_gb, &job.id, job.original_size)
+        });
+
         // Low-disk gate: before committing this job to 'encoding', ensure the destination
         // filesystem has room for the floor plus the encode (2× source). On a shortfall, stop
         // the run like "Pause after this" — leave the job 'queued', tell the UI why, and return
         // (nothing completed, so no "Queue complete" notification). Fail open: a 0 threshold, an
         // unresolvable parent, or a failed free-space query all let the encode proceed.
         // A remote job's encode happens in staging: its source copy and its result, about twice
-        // the source, which is what the headroom factor already reserves.
+        // the source, which is what the headroom factor already reserves. On a RAM disk it writes
+        // nothing here, so the free space here does not hold it up.
         let (gate_target, gate_path) = match &remote {
             Some((_, setup)) => (
                 setup.staging.join("result").to_string_lossy().into_owned(),
@@ -1101,7 +1121,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
             ),
             None => (job.output_path.clone(), job.output_path.clone()),
         };
-        if low_disk_min_gb > 0.0 {
+        if low_disk_min_gb > 0.0 && ram_disk.is_none() {
             if let Some(available) = destination_available_bytes(&gate_target) {
                 let floor = gb_to_bytes(low_disk_min_gb);
                 let source_size = job.original_size.unwrap_or(0).max(0) as u64;
@@ -1235,20 +1255,40 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
         );
 
         after_remote_job = remote.is_some();
-        let _turn = remote.as_ref().map(|(_, setup)| RemoteTurn {
+        let mut turn = remote.as_ref().map(|(_, setup)| RemoteTurn {
             ctx,
             setup,
             job_id: job.id.clone(),
+            disk: None,
+            keep_outage_marker: false,
         });
+        if let (Some(turn), Some(bytes)) = (turn.as_mut(), ram_disk) {
+            if let Err(e) = turn.make_disk(bytes) {
+                // This turn never asked the host about the job, so ADR 0007's marker still holds.
+                turn.keep_outage_marker =
+                    turn.back_to_the_queue(&file_name, &format!("no RAM disk ({e})"));
+                had_errors |= !turn.keep_outage_marker;
+                continue;
+            }
+            eprintln!("convertbar: staging {file_name} on a RAM disk of {bytes} bytes");
+        }
 
         // Which local file HandBrake reads. For a remote job it is the staged copy, and the pull
         // baseline is what every fingerprint of this job is taken from.
         let mut baseline: Option<crate::remote::RemoteStat> = None;
-        let input_path: String = match &remote {
-            None => job.source_path.clone(),
-            Some((host, setup)) => {
+        let input_path: String = match (&remote, &turn) {
+            (Some((host, setup)), Some(turn)) => {
                 emit_phase(ctx, &job.id, Some("Pulling…"));
-                match pull_source(ctx, setup, host, &job) {
+                let pulled = pull_source(ctx, setup, host, &job, turn.place());
+                // First of all: on a full disk, no failure says anything about the host or the
+                // file. The other two endings wrote nothing, or belong to a Cancel or a quit.
+                if !matches!(pulled, Err(PullFailure::Gone | PullFailure::Killed))
+                    && turn.disk_is_full()
+                {
+                    had_errors |= !turn.back_to_the_queue(&file_name, "its RAM disk is full");
+                    continue;
+                }
+                match pulled {
                     Ok((staged, stat)) => {
                         baseline = Some(stat);
                         staged.to_string_lossy().into_owned()
@@ -1323,6 +1363,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
                     Err(PullFailure::Killed) => continue,
                 }
             }
+            _ => job.source_path.clone(),
         };
 
         // Skip-by-source-media for a remote job probes the staged copy, the first moment the
@@ -1348,10 +1389,10 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
         }
 
         let in_place = is_in_place(&job.source_path, &job.output_path);
-        let encode_target = match &remote {
+        let encode_target = match &turn {
             // Straight to staging under the result's name: there is no local in-place temp.
-            Some((_, setup)) => {
-                let target = setup.staged_result(&job.output_path);
+            Some(turn) => {
+                let target = crate::remote::staged_result(turn.place(), &job.output_path);
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1449,7 +1490,7 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
                         Ok(0) => break,
                         Ok(n) => {
                             partial.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            while let Some(pos) = partial.find(|c: char| c == '\r' || c == '\n') {
+                            while let Some(pos) = partial.find(['\r', '\n']) {
                                 let line = partial[..pos].to_string();
                                 partial = partial[pos + 1..].to_string();
                                 if !line.is_empty() {
@@ -1510,6 +1551,13 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
         let tail = stderr_tail_thread
             .and_then(|t| t.join().ok())
             .unwrap_or_default();
+
+        // Before anything judges the result, and whatever the exit code says: a result that a full
+        // disk cut short must never be pushed over its original (ADR 0008).
+        if let Some(turn) = turn.as_ref().filter(|t| t.disk_is_full()) {
+            had_errors |= !turn.back_to_the_queue(&file_name, "its RAM disk is full");
+            continue;
+        }
 
         match exit_status {
             Ok(status) if status.success() => {
@@ -1962,17 +2010,101 @@ fn process_queue_pass(ctx: &Ctx) -> PassOutcome {
 
 /// A remote job's turn. The job stays the current job through push and finalize, so Pause and
 /// Cancel reach its transfers. On every way out of the turn — each `continue` in the queue loop
-/// drops it — the current job and its phase label are cleared and staging is emptied, so staging
-/// holds at most one job's source and result. Dropped outside any `ctx.db` lock: locals declared
+/// drops it — the current job and its phase label are cleared, its RAM disk is removed and staging
+/// is emptied, so there is at most one job's source and result. Dropped outside any `ctx.db` lock: locals declared
 /// after it drop first.
 struct RemoteTurn<'a> {
     ctx: &'a Ctx,
     setup: &'a crate::remote::RemoteSetup,
     job_id: String,
+    /// The device of the RAM disk made for this turn.
+    disk: Option<(&'a crate::ramdisk::RamDisks, String)>,
+    /// The job goes back into the queue without a look at the host: `REQUEUED_AFTER_OUTAGE_KEY`
+    /// is for its next turn.
+    keep_outage_marker: bool,
+}
+
+impl RemoteTurn<'_> {
+    fn make_disk(&mut self, bytes: u64) -> Result<(), String> {
+        let ram = self.setup.ram.as_ref().ok_or("not available here")?;
+        self.disk = Some((ram, ram.make(bytes)?));
+        Ok(())
+    }
+
+    /// The folder this turn's `source/` and `result/` are in: the RAM disk, or staging.
+    fn place(&self) -> &std::path::Path {
+        match &self.disk {
+            Some((ram, _)) => ram.mount(),
+            None => &self.setup.staging,
+        }
+    }
+
+    fn disk_is_full(&self) -> bool {
+        self.disk
+            .as_ref()
+            .is_some_and(|(ram, device)| ram.is_full(device))
+    }
+
+    /// Puts the job back into the queue at its old place, for the SSD. No error and no hook: its
+    /// next turn starts again from the pull. False when it did not go back: a Cancel booked it, or
+    /// the server is quitting and leaves the row for recovery, or the row could not be written.
+    fn back_to_the_queue(&self, file_name: &str, why: &str) -> bool {
+        if self.ctx.converter.is_shutting_down() {
+            return false;
+        }
+        let (requeued, dropped) = {
+            let db = self.ctx.db.lock().unwrap();
+            let requeued = db.execute(
+                "UPDATE jobs SET status = 'queued', started_at = NULL \
+                 WHERE id = ?1 AND status IN ('encoding', 'paused')",
+                params![self.job_id],
+            );
+            // The switch to `keep` drops in-place jobs that wait in the queue; this one was
+            // running then.
+            let dropped = get_cleanup_mode(&db) == "keep"
+                && crate::queue_ops::drop_queued_in_place_jobs(&db) > 0;
+            (requeued, dropped)
+        };
+        match requeued {
+            Ok(0) => return false,
+            Ok(_) => {}
+            // Left `encoding`, nothing would run or cancel the row until the next start.
+            Err(e) => {
+                record_job_error(
+                    self.ctx,
+                    &self.job_id,
+                    file_name,
+                    &format!("Could not go back into the queue: {e}"),
+                    crate::failure_class::FailureClass::Environment,
+                );
+                return false;
+            }
+        }
+        eprintln!("convertbar: {file_name} runs again on the SSD: {why}");
+        if let Some(ram) = &self.setup.ram {
+            ram.use_ssd_for(&self.job_id);
+        }
+        if dropped {
+            self.ctx.events.emit_t("queue-updated", ());
+        }
+        self.ctx.events.emit_t(
+            "job-status-changed",
+            serde_json::json!({ "job_id": self.job_id, "status": "queued" }),
+        );
+        true
+    }
 }
 
 impl Drop for RemoteTurn<'_> {
     fn drop(&mut self) {
+        // First, while the job is still current: a Cancel that comes now must find it. Not when
+        // the server quits, because it could end between unmount and detach, and then nothing
+        // finds the disk again. The next start removes one that is still mounted.
+        if let Some((ram, device)) = self.disk.take() {
+            if !self.ctx.converter.is_shutting_down() {
+                ram.remove(&device);
+            }
+        }
         *self
             .ctx
             .converter
@@ -1986,7 +2118,9 @@ impl Drop for RemoteTurn<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(db) = self.ctx.db.lock() {
-            if read_setting_opt(&db, REQUEUED_AFTER_OUTAGE_KEY).as_deref() == Some(&self.job_id) {
+            if !self.keep_outage_marker
+                && read_setting_opt(&db, REQUEUED_AFTER_OUTAGE_KEY).as_deref() == Some(&self.job_id)
+            {
                 write_setting(&db, REQUEUED_AFTER_OUTAGE_KEY, None);
             }
         }
@@ -2311,8 +2445,9 @@ fn pull_source(
     setup: &crate::remote::RemoteSetup,
     host: &str,
     job: &JobInfo,
+    place: &std::path::Path,
 ) -> Result<(std::path::PathBuf, crate::remote::RemoteStat), PullFailure> {
-    match pull_source_steps(ctx, setup, host, job) {
+    match pull_source_steps(ctx, setup, host, job, place) {
         Err(PullFailure::Gone | PullFailure::Failed(_)) if !job_still_running(ctx, &job.id) => {
             Err(PullFailure::Killed)
         }
@@ -2325,6 +2460,7 @@ fn pull_source_steps(
     setup: &crate::remote::RemoteSetup,
     host: &str,
     job: &JobInfo,
+    place: &std::path::Path,
 ) -> Result<(std::path::PathBuf, crate::remote::RemoteStat), PullFailure> {
     use crate::remote::{RemoteError, SourceState};
     // The roots bound what ConvertBar may replace or delete (ADR 0002), and they may have changed
@@ -2350,7 +2486,7 @@ fn pull_source_steps(
     if !job_still_running(ctx, &job.id) {
         return Err(PullFailure::Killed);
     }
-    let staged = setup.staged_source(&job.source_path);
+    let staged = crate::remote::staged_source(place, &job.source_path);
     let started = crate::remote::start_pull(setup, host, &job.source_path, &staged)
         .map_err(PullFailure::Failed)?;
     match run_transfer(ctx, &job.id, started) {
@@ -2617,10 +2753,7 @@ fn wait_for_active_child(converter: &ConverterState) -> std::io::Result<std::pro
                 }
                 None => {
                     // Child was already taken (e.g. by cancel), treat as failure
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "Process handle missing",
-                    ));
+                    return Err(std::io::Error::other("Process handle missing"));
                 }
             }
         }
@@ -7941,7 +8074,8 @@ HandBrake has exited.";
         std::fs::write(
             &p,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = --scan ]; then\n  [ -f '{scan}.slow' ] && sleep 1\n  [ -f '{scan}' ] && cat '{scan}'\n  exit 0\nfi\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    -i) printf '%s\\n' \"$2\" >> '{rec}' ;;\n    -o) out=$2 ;;\n  esac\n  shift\ndone\nprintf '%s' '{content}' > \"$out\"\nexit 0\n",
+                "#!/bin/sh\nif [ \"$1\" = --scan ]; then\n  [ -f '{scan}.slow' ] && sleep 1\n  [ -f '{scan}' ] && cat '{scan}'\n  exit 0\nfi\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    -i) printf '%s\\n' \"$2\" >> '{rec}' ;;\n    -o) out=$2 ;;\n  esac\n  shift\ndone\ncase $out in */ramdisk/*) [ -f '{ram}' ] && . '{ram}' ;; esac\nprintf '%s' '{content}' > \"$out\"\nexit 0\n",
+                ram = dir.join("on-ram.sh").display(),
                 scan = dir.join("scan.out").display(),
                 rec = record_to.display(),
             ),
@@ -7967,6 +8101,23 @@ HandBrake has exited.";
     #[cfg(unix)]
     impl RemoteWorld {
         fn new(result: &str) -> Self {
+            Self::build(result, None)
+        }
+
+        /// A world whose server can make RAM disks and has a size of 1 GB set.
+        fn with_ram_disk(result: &str) -> (Self, crate::ramdisk::testing::FakeRamDisk) {
+            let fake = crate::ramdisk::testing::FakeRamDisk::default();
+            let world = Self::build(result, Some(fake.clone()));
+            set_setting(&world.ctx.db, "remote_ram_disk_gb", "1");
+            set_setting(
+                &world.ctx.db,
+                "post_convert_webhook_url",
+                "http://receiver.invalid/hook",
+            );
+            (world, fake)
+        }
+
+        fn build(result: &str, ram: Option<crate::ramdisk::testing::FakeRamDisk>) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let base = std::fs::canonicalize(tmp.path()).unwrap();
             let root = base.join("share");
@@ -7986,10 +8137,11 @@ HandBrake has exited.";
                 },
             );
             set_setting(&ctx.db, "cleanup_mode", "delete");
-            let setup = crate::remote::testing::shim_setup(
+            let mut setup = crate::remote::testing::shim_setup(
                 &base,
                 &[("unraid", root.to_string_lossy().as_ref())],
             );
+            setup.ram = ram.map(|t| crate::ramdisk::RamDisks::new(Box::new(t), &setup.staging));
             std::fs::create_dir_all(&setup.staging).unwrap();
             std::fs::write(setup.staging.join("not-ours.txt"), "someone else's").unwrap();
             ctx.remote.set(setup).unwrap();
@@ -8069,6 +8221,47 @@ HandBrake has exited.";
             })
         }
 
+        fn ram_folder(&self) -> std::path::PathBuf {
+            self.setup().staging.join("ramdisk")
+        }
+
+        /// The `-i` of every HandBrake run, as "ram", "ssd" or the path itself.
+        fn encoded_on(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.hb_inputs)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| {
+                    if std::path::Path::new(l).starts_with(self.ram_folder().join("source")) {
+                        "ram".to_string()
+                    } else if std::path::Path::new(l)
+                        .starts_with(self.setup().staging.join("source"))
+                    {
+                        "ssd".to_string()
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect()
+        }
+
+        /// What HandBrake does in place of its normal run while its output is on the RAM disk.
+        fn on_the_ram_disk(&self, script: &str) {
+            std::fs::write(self.hb_inputs.with_file_name("on-ram.sh"), script).unwrap();
+        }
+
+        fn set_job(&self, id: &str, assignment: &str) {
+            let db = self.ctx.db.lock().unwrap();
+            let sql = format!("UPDATE jobs SET {assignment} WHERE id = ?1");
+            assert_eq!(db.execute(&sql, params![id]).unwrap(), 1);
+        }
+
+        fn pushes(&self) -> usize {
+            crate::remote::testing::shim_log(self.setup())
+                .iter()
+                .filter(|s| *s == "push")
+                .count()
+        }
+
         fn pushed(&self) -> bool {
             crate::remote::testing::shim_log(self.setup())
                 .iter()
@@ -8103,9 +8296,7 @@ HandBrake has exited.";
         let inputs = std::fs::read_to_string(&world.hb_inputs).unwrap();
         assert_eq!(
             inputs.trim(),
-            world
-                .setup()
-                .staged_source(&film)
+            crate::remote::staged_source(&world.setup().staging, &film)
                 .to_string_lossy()
                 .as_ref()
         );
@@ -8168,6 +8359,530 @@ HandBrake has exited.";
             crate::remote::testing::shim_log(world.setup()).is_empty(),
             "nothing ran on the host"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_job_that_fits_is_staged_on_a_disk_of_its_own_and_the_ssd_stays_untouched() {
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        let other = world.host_file("other.mkv", "another original, larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        world.queue_remote("j2", &other, &other);
+        world.set_job("j2", "queue_order = 1");
+        // Looked at from inside the turn: after it, staging is empty either way. The free space
+        // of the SSD does not matter to a job that writes nothing there.
+        let ssd = world.setup().staging.clone();
+        for step in ["pull", "push"] {
+            crate::remote::testing::hook_before(
+                world.setup(),
+                step,
+                &format!(
+                    "cd '{}' && {{ [ -e source ] || [ -e result ]; }} && touch wrote-to-ssd\nexit 0",
+                    ssd.display()
+                ),
+            );
+        }
+        set_setting(&world.ctx.db, "low_disk_min_gb", "1000000000");
+
+        process_queue(&world.ctx);
+
+        for (id, path) in [("j1", &film), ("j2", &other)] {
+            assert_eq!(world.row(id).0, "done", "{:?}", world.row(id).4);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "smaller");
+        }
+        assert_eq!(world.encoded_on(), ["ram", "ram"]);
+        assert!(!ssd.join("wrote-to-ssd").exists());
+        assert_eq!(
+            disk.calls(),
+            [
+                "attach 1073741824",
+                "mount /dev/disk91",
+                "remove /dev/disk91",
+                "attach 1073741824",
+                "mount /dev/disk92",
+                "remove /dev/disk92"
+            ],
+            "one disk for each job, gone before the next"
+        );
+        assert!(world.staging_is_empty());
+        assert!(!world.ram_folder().exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn every_other_job_uses_the_ssd_and_makes_no_disk() {
+        // 97 % of 1 GiB is 1041529569 bytes: twice 520764784 fits, one byte more does not.
+        let cases: [(&str, &str, &str, bool, bool); 9] = [
+            ("the largest that fits", "1", "520764784", false, true),
+            ("one byte too large", "1", "520764785", false, false),
+            ("unknown size", "1", "NULL", false, false),
+            ("size zero", "1", "0", false, false),
+            ("off", "0", "24", false, false),
+            ("not a number", "lots", "24", false, false),
+            ("infinite", "inf", "24", false, false),
+            ("negative", "-4", "24", false, false),
+            ("memory is short", "1", "24", true, false),
+        ];
+        for (case, setting, size, short, on_ram) in cases {
+            let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            world.set_job("j1", &format!("original_size = {size}"));
+            set_setting(&world.ctx.db, "remote_ram_disk_gb", setting);
+            disk.set(|d| d.memory_is_short = short);
+
+            process_queue(&world.ctx);
+
+            assert_eq!(world.row("j1").0, "done", "{case}");
+            let place = if on_ram { "ram" } else { "ssd" };
+            assert_eq!(world.encoded_on(), [place], "{case}");
+            assert_eq!(disk.calls().is_empty(), !on_ram, "{case}");
+        }
+
+        // A size over a quarter of the memory (16 GiB in the fake) counts as that quarter.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        set_setting(&world.ctx.db, "remote_ram_disk_gb", "500");
+        process_queue(&world.ctx);
+        assert_eq!(disk.calls()[0], "attach 17179869184");
+
+        // A size that is set, on a machine that can make no RAM disk.
+        let world = RemoteWorld::new("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        set_setting(&world.ctx.db, "remote_ram_disk_gb", "4");
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j1").0, "done");
+        assert_eq!(world.encoded_on(), ["ssd"]);
+
+        // A local job never asks for one, whatever its size.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        queue_job(&world.ctx.db, "j1", &film, &film, 24);
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j1").0, "done");
+        assert_eq!(world.encoded_on(), [film]);
+        assert!(disk.calls().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_disk_goes_at_the_end_of_every_turn_however_it_ends() {
+        type Prepare = fn(&RemoteWorld, &str);
+        let cases: [(&str, &str, &str, Prepare); 4] = [
+            (
+                "no gain",
+                "a re-encode larger than the original",
+                "skipped",
+                |_, _| {},
+            ),
+            ("gone", "smaller", "error", |_, film| {
+                std::fs::remove_file(film).unwrap()
+            }),
+            ("outage", "smaller", "error", |w, _| {
+                crate::remote::testing::fail_unreachable(w.setup(), "push")
+            }),
+            ("empty output", "", "error", |_, _| {}),
+        ];
+        for (case, result, status, prepare) in cases {
+            let (world, disk) = RemoteWorld::with_ram_disk(result);
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            prepare(&world, &film);
+
+            process_queue(&world.ctx);
+
+            assert_eq!(world.row("j1").0, status, "{case}");
+            assert_eq!(disk.calls().last().unwrap(), "remove /dev/disk91", "{case}");
+            assert_eq!(disk.calls().len(), 3, "{case}: no second attempt");
+            assert!(!world.ram_folder().exists(), "{case}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancel_on_the_ram_disk_removes_it_and_the_job_does_not_run_again() {
+        for step in ["pull", "push"] {
+            let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            // Full as well: the Cancel wins.
+            disk.set(|d| d.full_once = (step == "pull").then_some("source"));
+            crate::remote::testing::hook_before(
+                world.setup(),
+                step,
+                "exec >/dev/null 2>&1\nsleep 30",
+            );
+
+            std::thread::scope(|s| {
+                let queue = s.spawn(|| process_queue(&world.ctx));
+                world.wait_for_step(step);
+                crate::control::cancel_conversion(&world.ctx).unwrap();
+                queue.join().unwrap();
+            });
+
+            let (status, _, _, _, error) = world.row("j1");
+            assert_eq!(
+                (status.as_str(), error.as_deref()),
+                ("error", Some("Cancelled by user")),
+                "{step}"
+            );
+            assert_eq!(disk.calls().last().unwrap(), "remove /dev/disk91", "{step}");
+            assert_eq!(disk.calls().len(), 3, "{step}");
+            assert!(world.staging_is_empty(), "{step}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_disk_that_fills_during_the_encode_sends_the_job_to_the_ssd_and_nothing_short_is_pushed() {
+        // Whatever HandBrake says. The first case is the dangerous one: exit 0 and a short
+        // result that would win the size comparison and replace the original.
+        for (case, on_ram) in [
+            ("short, exit 0", "printf x > \"$out\"; exit 0"),
+            ("empty, exit 0", ": > \"$out\"; exit 0"),
+            (
+                "an error",
+                "printf x > \"$out\"; echo 'No space left on device' >&2; exit 4",
+            ),
+        ] {
+            let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            let other = world.host_file("other.mkv", "another original, larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            world.queue_remote("j2", &other, &other);
+            world.set_job("j2", "queue_order = 1, original_size = NULL");
+            disk.set(|d| d.full_once = Some("result"));
+            world.on_the_ram_disk(on_ram);
+
+            process_queue(&world.ctx);
+
+            let (status, converted, _, _, error) = world.row("j1");
+            assert_eq!((status.as_str(), converted), ("done", Some(7)), "{case}");
+            assert_eq!(error, None, "{case}");
+            assert_eq!(std::fs::read_to_string(&film).unwrap(), "smaller", "{case}");
+            assert_eq!(
+                world.encoded_on(),
+                ["ram", "ssd", "ssd"],
+                "{case}: again at once, on the SSD"
+            );
+            let done: Vec<_> = world
+                .sink
+                .payloads("job-completed")
+                .iter()
+                .map(|p| p["job_id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(done, ["j1", "j2"], "{case}: at its old place in the queue");
+            assert_eq!(world.pushes(), 2, "{case}: one push for each job");
+            assert_eq!(disk.calls().len(), 3, "{case}: one disk, gone");
+            let events = world.webhook_events();
+            assert_eq!(events.len(), 2, "{case}: one post-convert for each job");
+            assert!(events.iter().all(|e| e["status"] == "done"), "{case}");
+            assert!(world.sink.payloads("job-error").is_empty(), "{case}");
+            assert!(world.staging_is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pull_that_fails_on_a_full_disk_is_neither_an_outage_nor_an_error() {
+        // 255 is how an unreachable host answers, and also how ssh ends when it cannot write the
+        // file here. With the disk full it says nothing about the host.
+        for code in [255, 1] {
+            let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            disk.set(|d| d.full_once = Some("source"));
+            crate::remote::testing::hook_before(
+                world.setup(),
+                "pull",
+                &format!("mv \"$0\" \"$0.used\"\nexit {code}"),
+            );
+
+            process_queue(&world.ctx);
+
+            assert_eq!(world.row("j1").0, "done", "{code}: {:?}", world.row("j1").4);
+            assert_eq!(world.encoded_on(), ["ssd"], "{code}");
+            assert_eq!(world.ctx.converter.unreachable_stop(), None, "{code}");
+            assert_eq!(world.setting(UNREACHABLE_JOB_KEY), None, "{code}");
+            assert_ne!(
+                world.setting("queue_paused").as_deref(),
+                Some("true"),
+                "{code}"
+            );
+            assert_eq!(world.webhook_events().len(), 1, "{code}");
+            assert_eq!(disk.calls().len(), 3, "{code}");
+        }
+
+        // With room left on the disk, 255 is the outage it always was.
+        let (world, _disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        crate::remote::testing::fail_unreachable(world.setup(), "pull");
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j1").0, "error");
+        assert!(world.ctx.converter.unreachable_stop().is_some());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancel_and_a_quit_win_over_a_full_disk() {
+        for quit in [false, true] {
+            let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            disk.set(|d| d.full_once = Some("result"));
+            let started = world.root.join("started");
+            world.on_the_ram_disk(&format!("touch '{}'; exec sleep 30", started.display()));
+
+            std::thread::scope(|s| {
+                let queue = s.spawn(|| process_queue(&world.ctx));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !started.exists() {
+                    assert!(std::time::Instant::now() < deadline, "never encoded");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if quit {
+                    kill_active_child(&world.ctx.converter);
+                } else {
+                    crate::control::cancel_conversion(&world.ctx).unwrap();
+                }
+                queue.join().unwrap();
+            });
+
+            let (status, _, _, _, error) = world.row("j1");
+            if quit {
+                assert_eq!(status, "encoding", "left for the next start's recovery");
+                assert!(
+                    !disk.calls().iter().any(|c| c.starts_with("remove")),
+                    "left mounted, where the next start finds it: a server that ends between \
+                     unmount and detach leaves a disk that nothing can find again"
+                );
+            } else {
+                assert_eq!(
+                    (status.as_str(), error.as_deref()),
+                    ("error", Some("Cancelled by user"))
+                );
+            }
+            assert_eq!(world.encoded_on(), ["ram"]);
+            assert!(!world.pushed());
+        }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn a_cancel_that_meets_the_way_back_into_the_queue_still_wins() {
+        // The row is queued again while the disk is being removed, but for the user the job still
+        // runs. A Cancel then must not be lost.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        disk.set(|d| {
+            d.full_once = Some("result");
+            d.remove_takes = std::time::Duration::from_secs(1);
+        });
+
+        std::thread::scope(|s| {
+            let queue = s.spawn(|| process_queue(&world.ctx));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while disk.calls().len() < 3 {
+                assert!(std::time::Instant::now() < deadline, "never removed");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(world.row("j1").0, "queued");
+            crate::control::cancel_conversion(&world.ctx).unwrap();
+            queue.join().unwrap();
+        });
+
+        let (status, _, _, _, error) = world.row("j1");
+        assert_eq!(
+            (status.as_str(), error.as_deref()),
+            ("error", Some("Cancelled by user"))
+        );
+        assert_eq!(world.encoded_on(), ["ram"], "it does not run again");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_in_place_job_that_leaves_a_full_disk_is_dropped_when_the_mode_turned_keep() {
+        // Under `keep` no in-place job may wait in the queue: it would be pulled and encoded a
+        // second time, for a result that is thrown away.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        disk.set(|d| d.full_once = Some("result"));
+        let (at, go) = (world.root.join("at"), world.root.join("go"));
+        world.on_the_ram_disk(&format!(
+            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+            at.display(),
+            go.display()
+        ));
+
+        std::thread::scope(|s| {
+            let queue = s.spawn(|| process_queue(&world.ctx));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !at.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            crate::settings_ops::update_setting(&world.ctx, "cleanup_mode", "keep").unwrap();
+            std::fs::write(&go, "").unwrap();
+            queue.join().unwrap();
+        });
+
+        assert_eq!(world.encoded_on(), ["ram"]);
+        let left: i64 = world
+            .ctx
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(!world.sink.payloads("queue-updated").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&film).unwrap(),
+            "the original, much larger"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_disk_that_cannot_be_made_sends_the_job_to_the_ssd_without_an_error() {
+        for mount_fails in [false, true] {
+            let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+            let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+            world.queue_remote("j1", &film, &film);
+            disk.set(|d| {
+                d.attach_fails = !mount_fails;
+                d.mount_fails = mount_fails;
+            });
+
+            process_queue(&world.ctx);
+
+            assert_eq!(world.row("j1").0, "done", "mount fails: {mount_fails}");
+            assert_eq!(world.encoded_on(), ["ssd"]);
+            let mut want = vec!["attach 1073741824"];
+            if mount_fails {
+                want.extend(["mount /dev/disk91", "remove /dev/disk91"]);
+            }
+            assert_eq!(disk.calls(), want, "tried once, and nothing left behind");
+            assert_eq!(world.webhook_events().len(), 1, "one post-convert event");
+            assert_eq!(world.pushes(), 1);
+            assert!(world.sink.payloads("job-error").is_empty());
+        }
+
+        // A row that cannot be put back is booked: left `encoding`, nothing would run or cancel it
+        // until the next start.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        disk.set(|d| d.attach_fails = true);
+        world
+            .ctx
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER stay BEFORE UPDATE OF status ON jobs WHEN NEW.status = 'queued'
+                 BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+            )
+            .unwrap();
+        process_queue(&world.ctx);
+        let (status, _, _, _, error) = world.row("j1");
+        assert_eq!(status, "error");
+        assert!(error.unwrap().contains("disk I/O error"));
+
+        // Marked "SSD only", it then meets the low-disk stop like any other job, and keeps its
+        // mark: with room again, it does not ask for a disk a second time.
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let film = world.host_file("film.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j1", &film, &film);
+        disk.set(|d| d.attach_fails = true);
+        set_setting(&world.ctx.db, "low_disk_min_gb", "1000000000");
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j1").0, "queued");
+        assert!(world.ctx.converter.low_disk_pause().is_some());
+        disk.set(|d| d.attach_fails = false);
+        set_setting(&world.ctx.db, "low_disk_min_gb", "0");
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j1").0, "done");
+        assert_eq!(world.encoded_on(), ["ssd"]);
+        assert_eq!(disk.calls(), ["attach 1073741824"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_job_published_before_an_outage_is_still_booked_done_when_no_disk_can_be_made() {
+        // ADR 0007's edge needs the marker that the job was re-queued after an outage. The turn
+        // that failed to make a disk never looked at the host, so it must not spend it.
+        let (world, disk) = RemoteWorld::with_ram_disk("unused");
+        disk.set(|d| d.attach_fails = true);
+        let source = world.root.join("talk.wmv").to_string_lossy().into_owned();
+        let output = world.host_file("talk.mkv", "published", 0o644);
+        queue_job(&world.ctx.db, "j1", &source, &output, 100);
+        world.set_job("j1", "remote_host = 'unraid'");
+        write_setting(
+            &world.ctx.db.lock().unwrap(),
+            REQUEUED_AFTER_OUTAGE_KEY,
+            Some("j1"),
+        );
+
+        process_queue(&world.ctx);
+
+        let (status, converted, _, _, error) = world.row("j1");
+        assert_eq!((status.as_str(), converted), ("done", Some(9)), "{error:?}");
+        assert_eq!(world.setting(REQUEUED_AFTER_OUTAGE_KEY), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_disk_that_cannot_be_removed_sends_later_jobs_to_the_ssd_until_it_goes() {
+        let (world, disk) = RemoteWorld::with_ram_disk("smaller");
+        let films: Vec<String> = (1..=2)
+            .map(|n| world.host_file(&format!("film{n}.mkv"), "the original, much larger", 0o644))
+            .collect();
+        disk.set(|d| d.remove_fails = true);
+        world.queue_remote("j1", &films[0], &films[0]);
+        world.queue_remote("j2", &films[1], &films[1]);
+        world.set_job("j2", "queue_order = 1");
+
+        process_queue(&world.ctx);
+
+        assert_eq!(world.row("j1").0, "done", "its result stands");
+        assert_eq!(world.row("j2").0, "done");
+        assert_eq!(world.encoded_on(), ["ram", "ssd"]);
+        assert_eq!(
+            disk.calls(),
+            [
+                "attach 1073741824",
+                "mount /dev/disk91",
+                "remove /dev/disk91",
+                "remove /dev/disk91"
+            ],
+            "the second job tries again, and makes none beside it"
+        );
+
+        // It is tried again whatever the next job uses, above all while memory is short: the disk
+        // may be what makes it short.
+        disk.set(|d| {
+            d.remove_fails = false;
+            d.memory_is_short = true;
+        });
+        let film = world.host_file("film4.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j4", &film, &film);
+        process_queue(&world.ctx);
+        assert_eq!(world.encoded_on(), ["ram", "ssd", "ssd"]);
+        assert_eq!(disk.calls().len(), 5, "removed at last");
+        assert!(!world.ram_folder().exists());
+
+        disk.set(|d| d.memory_is_short = false);
+        let film = world.host_file("film3.mkv", "the original, much larger", 0o644);
+        world.queue_remote("j3", &film, &film);
+        process_queue(&world.ctx);
+        assert_eq!(world.row("j3").0, "done");
+        assert_eq!(world.encoded_on(), ["ram", "ssd", "ssd", "ram"]);
+        assert!(!world.ram_folder().exists());
     }
 
     #[test]

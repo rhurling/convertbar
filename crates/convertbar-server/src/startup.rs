@@ -41,12 +41,12 @@ pub fn normalize_server_settings(ctx: &Ctx) {
     }
 }
 
-/// Prepares staging (created, then emptied: a crash can leave a job's copy behind) and hands the
-/// remote roots to `ctx`, with the system `ssh`. Refuses when staging cannot be created.
+/// Prepares staging (created, then emptied: a crash can leave a job's copy behind) and hands the remote roots to `ctx`, with the system `ssh`. Refuses when staging cannot be created.
 pub fn load_remote_roots(
     ctx: &Ctx,
     roots: Vec<convertbar_core::remote::RemoteRoot>,
     staging: std::path::PathBuf,
+    ram_disk_tool: Option<Box<dyn convertbar_core::ramdisk::RamDiskTool>>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(&staging).map_err(|e| {
         format!(
@@ -54,15 +54,25 @@ pub fn load_remote_roots(
             staging.display()
         )
     })?;
+    let ram = ram_disk_tool.map(|t| convertbar_core::ramdisk::RamDisks::new(t, &staging));
     let setup = convertbar_core::remote::RemoteSetup {
         roots,
         staging,
         ssh: std::path::PathBuf::from("ssh"),
+        ram,
     };
     setup.empty_staging();
     ctx.remote
         .set(setup)
         .map_err(|_| "the remote roots were already loaded".to_string())
+}
+
+/// The program that makes RAM disks on this system, if it can.
+pub fn ram_disk_tool() -> Option<Box<dyn convertbar_core::ramdisk::RamDiskTool>> {
+    #[cfg(target_os = "macos")]
+    return Some(Box::new(convertbar_core::ramdisk::SystemRamDisk));
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// Imports the configured preset file into `ctx`, or refuses with the reason startup must stop.
@@ -110,6 +120,12 @@ pub fn load_preset_import(ctx: &Ctx, file: &std::path::Path) -> Result<(), Strin
 /// `watcher::start` run — neither may be called while still holding `ctx.db`, mirroring the
 /// desktop block's own scoping.
 pub fn boot(ctx: &Arc<Ctx>) {
+    // A crash or a quit can leave a job's RAM disk mounted. Here and not in `load_remote_roots`:
+    // the port is ours by now, so the disk is not the one of a server that still runs.
+    if let Some(ram) = ctx.remote.get().and_then(|setup| setup.ram.as_ref()) {
+        ram.remove_leftover();
+    }
+
     let has_queued;
     let queue_paused;
     {
@@ -247,6 +263,38 @@ mod tests {
             params![if paused { "true" } else { "false" }],
         )
         .unwrap();
+    }
+
+    // --- load_remote_roots ---
+
+    #[test]
+    fn a_ram_disk_left_by_a_crash_is_removed_at_start_and_only_that_one() {
+        use convertbar_core::ramdisk::testing::FakeRamDisk;
+        for (left_at, removed) in [("ramdisk", true), ("ramdisk/other", false), ("mine", false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let staging = tmp.path().join("staging");
+            let disk = FakeRamDisk::default();
+            disk.leave_mounted("/dev/disk7", &staging.join(left_at));
+            std::fs::create_dir_all(staging.join("source")).unwrap();
+            std::fs::write(staging.join("source/film.mkv"), "x").unwrap();
+            std::fs::write(staging.join("not-ours.txt"), "x").unwrap();
+            let ctx = test_ctx(test_conn());
+
+            load_remote_roots(&ctx, vec![], staging.clone(), Some(Box::new(disk.clone()))).unwrap();
+
+            assert!(
+                disk.calls().is_empty(),
+                "not before the port is bound: another server may be using it"
+            );
+            boot(&ctx);
+
+            let want: &[&str] = if removed { &["remove /dev/disk7"] } else { &[] };
+            assert_eq!(disk.calls(), want, "{left_at}");
+            assert_eq!(staging.join(left_at).join("left").exists(), !removed);
+            assert!(!staging.join("source").exists(), "{left_at}");
+            assert!(staging.join("not-ours.txt").exists(), "{left_at}");
+            assert!(ctx.remote.get().unwrap().ram.is_some());
+        }
     }
 
     // --- normalize_server_settings ---

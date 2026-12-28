@@ -315,11 +315,14 @@ pub fn cancel_conversion(ctx: &Ctx) -> Result<(), String> {
             // then the row sorts to the bottom of History (ordered by completed_at DESC)
             // instead of showing up as the most recent entry, which is where a just-cancelled
             // job belongs. Only a row still running is cancelled: a remote job stays current
-            // after its booking, through a post-convert hook that can block for minutes.
+            // after its booking, through a post-convert hook that can block for minutes. A remote
+            // job is `queued` and still current while its turn ends on the way back into the
+            // queue: a Cancel there must not lose to the next claim.
             let update_result = db.execute(
                 "UPDATE jobs SET status = 'error', error_message = 'Cancelled by user', \
                  failure_class = ?2, completed_at = ?3 \
-                 WHERE id = ?1 AND status IN ('encoding', 'paused')",
+                 WHERE id = ?1 AND (status IN ('encoding', 'paused') \
+                                    OR (status = 'queued' AND remote_host IS NOT NULL))",
                 params![
                     job_id,
                     crate::failure_class::FailureClass::Environment.as_str(),

@@ -309,7 +309,7 @@ caveats it also documents inline:
 | `CONVERTBAR_BROWSE_ROOTS` | `/` | Colon-separated paths the web file browser may navigate. Restrict it to your media mount(s), e.g. `/media`. |
 | `CONVERTBAR_PRESET_FILE` | *(none)* | Path to a HandBrake preset file (as exported from HandBrake) to import. Its presets are listed ahead of the built-ins and every encode passes it to HandBrakeCLI, so custom presets, e.g. one that keeps every audio and subtitle track, can be selected. The output's extension follows the chosen preset's container (MP4, MKV or WebM). The server refuses to start if the file is unreadable, defines no presets, reuses a built-in preset's name (HandBrake would silently use the built-in), or HandBrakeCLI cannot be found. Not configurable through the web UI or the HTTP API. |
 | `CONVERTBAR_REMOTE_ROOTS` | *(none)* | Comma-separated `host:/dir` pairs naming directories on other machines that ConvertBar re-encodes over ssh, e.g. `unraid:/mnt/user/DATA,hetzner:/srv/media`. `host` is an alias from the server account's ssh config. A malformed entry refuses startup. Native server binary only — see [Remote roots over ssh](#remote-roots-over-ssh). Not configurable through the web UI or the HTTP API. |
-| `CONVERTBAR_STAGING_DIR` | `staging` beside the database | Local directory a remote job's source is pulled to and its result encoded into. It needs room for twice the largest source; the low-disk check looks here for remote jobs. ConvertBar only ever writes and empties its `source/` and `result/` subdirectories. |
+| `CONVERTBAR_STAGING_DIR` | `staging` beside the database | Local directory a remote job's source is pulled to and its result encoded into. It needs room for twice the largest source; the low-disk check looks here for remote jobs. ConvertBar only ever writes and empties its `source/` and `result/` subdirectories, and mounts the [RAM disk](#ram-disk-for-remote-jobs) on `ramdisk/`. |
 | `CONVERTBAR_TRUSTED_PROXIES` | *(none)* | Comma-separated IPs or CIDR ranges whose `X-Forwarded-For` header is believed, so login throttling counts real client addresses instead of the proxy's. **Set this as narrowly as possible** — see [Auth](#auth). |
 | `CONVERTBAR_POST_CONVERT_COMMAND` | *(none)* | Script or executable to run after each conversion — see [Post-convert hooks](#post-convert-hooks). Not configurable through the web UI or the HTTP API; environment-variable-only by design. |
 | `CONVERTBAR_QUEUE_DRAINED_COMMAND` | *(none)* | Script or executable to run when the queue finishes a true drain. Same restriction as above. |
@@ -449,6 +449,30 @@ the job fails and both files stay.
   A path that no longer exists is queued, and the queue reports it as gone, as for a local file.
 - **Skip-by-source-media** applies after the pull, before the encode.
 - **Watched folders** cannot point at a remote root.
+
+#### RAM disk for remote jobs
+
+On macOS the server can stage a small remote job in memory, so that its source copy and its result
+never touch the local SSD. Set the size in GB in the web UI (*Settings → RAM disk for remote
+jobs*), or through the API:
+
+```sh
+curl -X PUT http://localhost:8080/api/settings/remote_ram_disk_gb \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"value":"4"}'
+```
+
+- **Which jobs:** those where twice the source fits into the size, less 3 % for the file system.
+  Every other job uses staging on the disk, and so does every job while macOS reports memory
+  pressure.
+- **The disk** is made for one job and removed after it, so it takes memory only while such a job
+  runs. A changed size counts from the next job.
+- **When a result fills it,** the job goes back into the queue and runs again on the SSD. That is
+  no error, and nothing of the short result reaches the host.
+- **`0` turns it off,** which is the default. A size over a quarter of the machine's memory counts
+  as that quarter. `GET /api/info` answers it as `remote_ram_disk_max_gb`, which is `0` where no
+  RAM disk can be made (Linux, or no remote roots).
+
+The server log names the jobs that used it.
 
 ## Development
 

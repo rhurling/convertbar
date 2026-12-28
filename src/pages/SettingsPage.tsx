@@ -58,6 +58,9 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
   const [hbDraft, setHbDraft] = useState(settings?.handbrake_path ?? "");
   const [markerDraft, setMarkerDraft] = useState(settings?.watch_skip_marker ?? "");
   const [diskDraft, setDiskDraft] = useState(String(settings?.low_disk_min_gb ?? 0));
+  const [ramDraft, setRamDraft] = useState(String(settings?.remote_ram_disk_gb ?? 0));
+  // 0 hides the field: no remote roots, or a machine where the server cannot make a RAM disk.
+  const [ramMaxGb, setRamMaxGb] = useState(0);
   const [suffixDraft, setSuffixDraft] = useState(presetSuffix);
   const [resolvedSuffix, setResolvedSuffix] = useState("");
 
@@ -91,6 +94,7 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
       .then((info) => {
         setAppVersion(info.version);
         setGroupScoped(info.priority_is_group_scoped);
+        setRamMaxGb(info.remote_roots?.length ? info.remote_ram_disk_max_gb : 0);
       })
       .catch(() => {});
   }, []);
@@ -103,6 +107,9 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
   useEffect(() => {
     if (settings) setDiskDraft(String(settings.low_disk_min_gb));
   }, [settings?.low_disk_min_gb]);
+  useEffect(() => {
+    if (settings) setRamDraft(String(settings.remote_ram_disk_gb));
+  }, [settings?.remote_ram_disk_gb]);
   useEffect(() => {
     setSuffixDraft(presetSuffix);
   }, [presetSuffix]);
@@ -203,6 +210,12 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
   const commitDisk = () => {
     if (diskDraft !== String(settings?.low_disk_min_gb)) {
       updateSetting("low_disk_min_gb", diskDraft);
+    }
+  };
+
+  const commitRam = () => {
+    if (ramDraft !== String(settings?.remote_ram_disk_gb)) {
+      updateSetting("remote_ram_disk_gb", ramDraft);
     }
   };
 
@@ -316,6 +329,7 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
     commitHbPath();
     commitMarker();
     commitDisk();
+    commitRam();
     commitSuffix();
     commitPcUrl();
     commitPcHeaders();
@@ -356,6 +370,8 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
   // which originals get replaced, so it must not guess a container.
   const container = presetMetadata?.container;
   const previewFilename = `vacation${resolvedSuffix}.${container ?? "mp4"}`;
+
+  const ramMaxLabel = `${Number(ramMaxGb.toFixed(1))} GB`;
 
   const visibleVariables = VARIABLES.filter(
     ({ key }) => presetMetadata && presetMetadata[key],
@@ -640,6 +656,40 @@ export default function SettingsPage({ onHbPathChanged }: SettingsPageProps) {
           from the Queue tab once you&apos;ve freed space. Set to 0 to never pause.
         </p>
       </div>
+
+      {ramMaxGb > 0 && (
+        <div className="setting-group">
+          <label className="setting-label" htmlFor="remote-ram-disk-gb">
+            RAM disk for remote jobs
+          </label>
+          <div className="setting-row">
+            <input
+              id="remote-ram-disk-gb"
+              className="setting-input"
+              type="number"
+              min="0"
+              step="0.5"
+              value={ramDraft}
+              onChange={(e) => setRamDraft(e.target.value)}
+              onBlur={commitRam}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+              }}
+            />
+            <span>GB</span>
+          </div>
+          <p className="setting-hint">
+            Remote files up to about half this size are pulled and encoded in memory instead of
+            on this machine&apos;s disk, which saves it wear. Larger files use the disk. The
+            memory is in use only while such a job runs. Set to 0 to turn it off.
+          </p>
+          {Number(ramDraft) > ramMaxGb && (
+            <p className="setting-hint">
+              This counts as {ramMaxLabel}, a quarter of this machine&apos;s memory.
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="setting-group">
         <label className="setting-label">Watched-folder skip marker</label>

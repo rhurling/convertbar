@@ -278,6 +278,7 @@ pub fn init_db(conn: &Connection) -> Result<DbInit> {
         ("skip_by_source_media", "false"),
         ("watch_skip_marker", ".downloading"),
         ("low_disk_min_gb", "0"),
+        ("remote_ram_disk_gb", "0"),
         ("bad_source_action", "trash"),
         ("update_mode", "automatic"),
         ("history_show_duration", "true"),
@@ -351,7 +352,7 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 27);
+        assert_eq!(count, 28);
 
         // Platform-neutral fixed defaults.
         assert_eq!(setting(&conn, "cleanup_mode").as_deref(), Some("trash"));
@@ -439,7 +440,7 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 27);
+        assert_eq!(count, 28);
     }
 
     #[test]

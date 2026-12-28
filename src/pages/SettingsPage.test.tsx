@@ -11,6 +11,7 @@ vi.mock("../components/UpdatePanel", () => ({ default: () => null }));
 import { invoke } from "@tauri-apps/api/core";
 import SettingsPage from "./SettingsPage";
 import type { AppSettings, PresetMetadata } from "../lib/tauri";
+import type { AppInfo } from "../lib/transport/types";
 
 const invokeMock = vi.mocked(invoke);
 
@@ -32,6 +33,7 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     skip_by_source_media: true,
     watch_skip_marker: ".downloading",
     low_disk_min_gb: 0,
+    remote_ram_disk_gb: 0,
     bad_source_action: "trash",
     update_mode: "automatic",
     history_show_duration: true,
@@ -83,10 +85,16 @@ async function waitForSettingsToSettle() {
  * hook test below rather than retrofitted onto the four older server-head tests, which inline
  * their own variants with test-specific responses.
  */
-function serverHeadFetch() {
-  return vi.fn((path: string) => {
+function serverHeadFetch(
+  { settings = {}, info = {} }: { settings?: Partial<AppSettings>; info?: Partial<AppInfo> } = {},
+) {
+  return vi.fn((path: string, _init?: RequestInit) => {
     if (path === "/api/settings") {
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(makeSettings()) });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(makeSettings(settings)),
+      });
     }
     if (path === "/api/handbrake/presets") {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(["Fast 1080p30"]) });
@@ -102,6 +110,7 @@ function serverHeadFetch() {
             can_pause_process: true,
             auth_required: false,
             browse_roots: [],
+            ...info,
           }),
       });
     }
@@ -337,6 +346,65 @@ describe("SettingsPage", () => {
         value: "2.5",
       }),
     );
+  });
+
+  describe("the RAM disk for remote jobs", () => {
+    const LABEL = /ram disk for remote jobs/i;
+    const REMOTE = {
+      remote_roots: [{ host: "unraid", dir: "/mnt/user/DATA" }],
+      remote_ram_disk_max_gb: 16,
+    };
+
+    async function renderOnServer(info: Partial<AppInfo>, settings: Partial<AppSettings> = {}) {
+      const fetchMock = serverHeadFetch({ info, settings });
+      vi.stubEnv("VITE_HEAD", "server");
+      vi.stubGlobal("fetch", fetchMock);
+      vi.resetModules();
+      const { default: ServerPage } = await import("./SettingsPage");
+      render(<ServerPage />);
+      await waitForSettingsToSettle();
+      // The version arrives with the same answer as the roots and the largest size.
+      await screen.findByText(/1\.2\.3/);
+      return fetchMock;
+    }
+
+    it("shows the size, which jobs use it, and saves on blur", async () => {
+      const fetchMock = await renderOnServer(REMOTE, { remote_ram_disk_gb: 4 });
+      const input = screen.getByLabelText(LABEL);
+      expect(input).toHaveValue(4);
+      expect(screen.getByText(/up to about half this size/i)).toBeInTheDocument();
+      expect(screen.queryByText(/counts as 16 GB/i)).not.toBeInTheDocument();
+
+      fireEvent.change(input, { target: { value: "2.5" } });
+      const writes = () =>
+        fetchMock.mock.calls.filter(([path]) => path === "/api/settings/remote_ram_disk_gb");
+      expect(writes()).toHaveLength(0);
+      fireEvent.blur(input);
+      await waitFor(() => expect(writes()).toHaveLength(1));
+      expect(writes()[0][1]).toMatchObject({
+        method: "PUT",
+        body: JSON.stringify({ value: "2.5" }),
+      });
+    });
+
+    it("says when the size is over what this machine allows", async () => {
+      await renderOnServer(REMOTE, { remote_ram_disk_gb: 40 });
+      expect(screen.getByText(/counts as 16 GB/i)).toBeInTheDocument();
+    });
+
+    it.each([
+      ["without remote roots", { ...REMOTE, remote_roots: [] }],
+      ["where no RAM disk can be made", { ...REMOTE, remote_ram_disk_max_gb: 0 }],
+    ])("is not there %s", async (_case, info) => {
+      await renderOnServer(info);
+      expect(screen.queryByLabelText(LABEL)).not.toBeInTheDocument();
+    });
+
+    it("is never there on the desktop", async () => {
+      render(<SettingsPage />);
+      await waitForSettingsToSettle();
+      expect(screen.queryByLabelText(LABEL)).not.toBeInTheDocument();
+    });
   });
 
   it("does not persist the suffix per edit; commits on blur", async () => {

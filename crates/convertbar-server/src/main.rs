@@ -89,7 +89,12 @@ async fn main() {
                 .map(|d| d.join("staging"))
                 .unwrap_or_else(|| std::path::PathBuf::from("staging"))
         });
-        if let Err(e) = startup::load_remote_roots(&ctx, config.remote_roots.clone(), staging) {
+        if let Err(e) = startup::load_remote_roots(
+            &ctx,
+            config.remote_roots.clone(),
+            staging,
+            startup::ram_disk_tool(),
+        ) {
             eprintln!("convertbar-server: {e}");
             std::process::exit(1);
         }

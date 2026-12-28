@@ -97,6 +97,8 @@ export interface AppSettings {
   skip_by_source_media: boolean;
   watch_skip_marker: string;
   low_disk_min_gb: number;
+  // Server head only: the RAM disk size for remote jobs, 0 = off.
+  remote_ram_disk_gb: number;
   bad_source_action: "trash" | "delete";
   // Narrowed like bad_source_action: get_settings runs the raw stored string through
   // `normalize_update_mode` before returning it, so only these three ever reach the frontend.
@@ -250,6 +252,9 @@ export interface AppInfo {
   // Server-only: CONVERTBAR_REMOTE_ROOTS as configured (never resolved — remote listings answer
   // in paths as named). Always empty on desktop.
   remote_roots: RemoteRoot[];
+  // The largest RAM disk for remote jobs, in GB. 0 on desktop, without remote roots, and where the
+  // server cannot make one. A larger remote_ram_disk_gb counts as this.
+  remote_ram_disk_max_gb: number;
 }
 
 /** A directory on an ssh host that the server re-encodes in place. */
