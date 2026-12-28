@@ -26,9 +26,10 @@ pub trait RamDiskTool: std::fmt::Debug + Send + Sync {
     fn attach(&self, bytes: u64) -> Result<String, String>;
     /// Formats `device` and mounts it at `at`, an existing folder.
     fn mount(&self, device: &str, at: &Path) -> Result<(), String>;
-    /// Unmounts and removes `device`. Succeeds when no RAM disk has that device any more.
-    fn remove(&self, device: &str) -> Result<(), String>;
-    /// The device of the RAM disk mounted at exactly `at`, and of nothing else.
+    /// Unmounts and removes `device`. Device names are used again, so it touches nothing, and
+    /// succeeds, unless `device` is a RAM disk that is mounted at `at` or nowhere.
+    fn remove(&self, device: &str, at: &Path) -> Result<(), String>;
+    /// The device of whatever is mounted at exactly `at`.
     fn mounted_at(&self, at: &Path) -> Option<String>;
     /// Free and total bytes of `device` mounted at `at`; `None` when it is not mounted there.
     fn space(&self, device: &str, at: &Path) -> Option<(u64, u64)>;
@@ -66,13 +67,17 @@ impl RamDisks {
     /// The size of the disk this job is staged on, or `None` for the SSD: twice the source must
     /// fit into the set size less 3 % for the file system.
     pub fn size_for(&self, setting_gb: f64, job_id: &str, source_size: Option<i64>) -> Option<u64> {
+        // Before anything else decides: a disk that is stuck keeps its memory, which may be the
+        // very reason that memory is short.
+        if !self.clear_stuck() {
+            return None;
+        }
         let source = u64::try_from(source_size?).ok().filter(|s| *s > 0)?;
         let size = crate::converter::gb_to_bytes(setting_gb).min(self.tool.max_bytes());
         let usable = size * 97 / 100;
         if source.saturating_mul(2) > usable
             || self.ssd_only.lock().unwrap().contains(job_id)
             || self.tool.memory_is_short()
-            || !self.clear_stuck()
         {
             return None;
         }
@@ -93,7 +98,7 @@ impl RamDisks {
 
     /// Removes a disk. One that will not go is logged and remembered: the job's result stands.
     pub fn remove(&self, device: &str) {
-        let result = self.tool.remove(device);
+        let result = self.tool.remove(device, &self.mount);
         if let Err(e) = &result {
             eprintln!(
                 "convertbar: the RAM disk {device} could not be removed, remote jobs use the SSD \
@@ -115,7 +120,7 @@ impl RamDisks {
     /// Before the queue runs: removes the disk that a crashed or stopped server left mounted.
     pub fn remove_leftover(&self) {
         if let Some(device) = self.tool.mounted_at(&self.mount) {
-            eprintln!("convertbar: removing the RAM disk {device} left by an earlier run");
+            eprintln!("convertbar: {device} is mounted for RAM disks already, removing it");
             self.remove(&device);
         }
     }
@@ -150,6 +155,7 @@ pub mod testing {
         pub attach_fails: bool,
         pub mount_fails: bool,
         pub remove_fails: bool,
+        pub remove_takes: std::time::Duration,
         /// The disk is full once this folder exists on it.
         pub full_once: Option<&'static str>,
         mounted: Option<(String, PathBuf)>,
@@ -206,9 +212,13 @@ pub mod testing {
             Ok(())
         }
 
-        fn remove(&self, device: &str) -> Result<(), String> {
+        fn remove(&self, device: &str, _at: &Path) -> Result<(), String> {
             let mut s = self.0.lock().unwrap();
             s.calls.push(format!("remove {device}"));
+            let takes = s.remove_takes;
+            drop(s);
+            std::thread::sleep(takes);
+            let mut s = self.0.lock().unwrap();
             if s.remove_fails {
                 return Err("resource busy".to_string());
             }

@@ -40,7 +40,7 @@ impl super::RamDiskTool for SystemRamDisk {
     }
 
     fn mount(&self, device: &str, at: &Path) -> Result<(), String> {
-        if mounted_device(at).is_some() {
+        if self.mounted_at(at).is_some() {
             return Err(format!("{} already has a disk mounted on it", at.display()));
         }
         run(
@@ -61,15 +61,18 @@ impl super::RamDiskTool for SystemRamDisk {
         Ok(())
     }
 
-    fn remove(&self, device: &str) -> Result<(), String> {
+    fn remove(&self, device: &str, at: &Path) -> Result<(), String> {
+        let at = std::fs::canonicalize(at).unwrap_or_else(|_| at.to_path_buf());
         let mut last = String::new();
         for attempt in 0..REMOVE_ATTEMPTS {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(300));
             }
             // Asked every time: a device that is gone, or has become another disk, is not ours.
-            if !is_ram_disk(device)? {
-                return Ok(());
+            let info = run(HDIUTIL, &["info".as_ref()])?;
+            match ram_disks(&info).into_iter().find(|(d, _)| *d == device) {
+                Some((_, mount)) if mount.is_empty() || Path::new(mount) == at => {}
+                _ => return Ok(()),
             }
             let unmounted = run("/sbin/umount", &[device.as_ref()]);
             match run(HDIUTIL, &["detach".as_ref(), device.as_ref()]) {
@@ -81,7 +84,7 @@ impl super::RamDiskTool for SystemRamDisk {
     }
 
     fn mounted_at(&self, at: &Path) -> Option<String> {
-        mounted_device(at).filter(|d| is_ram_disk(d).unwrap_or(false))
+        file_system_at(at).map(|fs| fs.device)
     }
 
     fn space(&self, device: &str, at: &Path) -> Option<(u64, u64)> {
@@ -97,33 +100,26 @@ fn disk_device(line: &str) -> Option<&str> {
     (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(device)
 }
 
-fn is_ram_disk(device: &str) -> Result<bool, String> {
-    Ok(ram_devices(&run(HDIUTIL, &["info".as_ref()])?).contains(&device))
-}
-
-/// The devices of all RAM disks in `hdiutil info`, which lists each image as a block of
-/// `key : value` lines followed by its devices.
-fn ram_devices(info: &str) -> Vec<&str> {
+/// The device and the mount folder ("" for none) of all RAM disks in `hdiutil info`, which lists
+/// each image as a block of `key : value` lines followed by its devices.
+fn ram_disks(info: &str) -> Vec<(&str, &str)> {
     let mut in_ram_image = false;
-    let mut devices = Vec::new();
+    let mut disks = Vec::new();
     for line in info.lines() {
         if let Some(image) = line.strip_prefix("image-path") {
             in_ram_image = image.trim_start_matches([' ', ':']).starts_with("ram://");
         } else if in_ram_image {
-            devices.extend(disk_device(line));
+            let mount = line.splitn(3, '\t').nth(2).unwrap_or_default();
+            disks.extend(disk_device(line).map(|d| (d, mount)));
         }
     }
-    devices
+    disks
 }
 
 struct FileSystem {
     device: String,
     free: u64,
     total: u64,
-}
-
-fn mounted_device(at: &Path) -> Option<String> {
-    file_system_at(at).map(|fs| fs.device)
 }
 
 /// The file system mounted at exactly `at`; `None` when `at` is a folder of another one.
@@ -218,12 +214,21 @@ mod tests {
             ================================================\n\
             image-path      : ram://131072\n\
             blockcount      : 131072\n\
-            /dev/disk4\t\t/Users/me/staging/ramdisk\n\
+            /dev/disk4\t\t/Users/me/my staging/ramdisk\n\
+            ================================================\n\
+            image-path      : ram://2048\n\
+            /dev/disk6\t\t\n\
             ================================================\n\
             image-path      : /Users/me/ram://odd.dmg\n\
             /dev/disk5\tGUID_partition_scheme\t\n\
             /dev/disk5s1\tApple_HFS\t/Volumes/Odd\n";
-        assert_eq!(ram_devices(info), ["/dev/disk4"]);
+        assert_eq!(
+            ram_disks(info),
+            [
+                ("/dev/disk4", "/Users/me/my staging/ramdisk"),
+                ("/dev/disk6", "")
+            ]
+        );
         // What `hdiutil attach -nomount` prints, and what must never reach a later command.
         assert_eq!(
             disk_device("/dev/disk4          \t                               \t\n"),
@@ -241,11 +246,16 @@ mod tests {
         }
     }
 
+    fn is_ram_disk(device: &str) -> bool {
+        let info = run(HDIUTIL, &["info".as_ref()]).unwrap();
+        ram_disks(&info).iter().any(|(d, _)| *d == device)
+    }
+
     /// Removes the disk of a test that failed half-way.
-    struct Remove(String);
+    struct Remove(String, std::path::PathBuf);
     impl Drop for Remove {
         fn drop(&mut self) {
-            let _ = SystemRamDisk.remove(&self.0);
+            let _ = SystemRamDisk.remove(&self.0, &self.1);
         }
     }
 
@@ -258,7 +268,7 @@ mod tests {
         assert!(SystemRamDisk.max_bytes() > bytes);
         for round in 0..10 {
             let device = ram.make(bytes).unwrap();
-            let _guard = Remove(device.clone());
+            let _guard = Remove(device.clone(), ram.mount().to_path_buf());
             assert!(!ram.is_full(&device), "round {round}: an empty disk");
             assert_eq!(
                 SystemRamDisk.mounted_at(ram.mount()).as_ref(),
@@ -276,16 +286,28 @@ mod tests {
             assert!(ram.is_full(&device), "round {round}: a filled disk");
 
             ram.remove(&device);
-            assert!(!is_ram_disk(&device).unwrap(), "round {round}");
+            assert!(!is_ram_disk(&device), "round {round}");
             assert!(!ram.mount().exists(), "round {round}");
             assert!(ram.is_full(&device), "a disk that is gone has no room");
         }
 
+        // A stuck disk's name can belong to another program's RAM disk by now.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let other = SystemRamDisk.attach(bytes).unwrap();
+        let guard = Remove(other.clone(), elsewhere.clone());
+        SystemRamDisk.mount(&other, &elsewhere).unwrap();
+        SystemRamDisk.remove(&other, ram.mount()).unwrap();
+        assert!(is_ram_disk(&other), "not ours, so left alone");
+        assert!(SystemRamDisk.mounted_at(&elsewhere).is_some());
+        drop(guard);
+        assert!(!is_ram_disk(&other));
+
         // A server that stopped in the middle of a job, and its next start.
         let device = ram.make(bytes).unwrap();
-        let _guard = Remove(device.clone());
+        let _guard = Remove(device.clone(), ram.mount().to_path_buf());
         std::fs::write(ram.mount().join("left"), "x").unwrap();
         RamDisks::new(Box::new(SystemRamDisk), tmp.path()).remove_leftover();
-        assert!(!is_ram_disk(&device).unwrap(), "the leftover");
+        assert!(!is_ram_disk(&device), "the leftover");
     }
 }

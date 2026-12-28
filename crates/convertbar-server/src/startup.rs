@@ -41,8 +41,7 @@ pub fn normalize_server_settings(ctx: &Ctx) {
     }
 }
 
-/// Prepares staging (created, then emptied: a crash can leave a job's copy or its RAM disk
-/// behind) and hands the remote roots to `ctx`, with the system `ssh`. Refuses when staging cannot be created.
+/// Prepares staging (created, then emptied: a crash can leave a job's copy behind) and hands the remote roots to `ctx`, with the system `ssh`. Refuses when staging cannot be created.
 pub fn load_remote_roots(
     ctx: &Ctx,
     roots: Vec<convertbar_core::remote::RemoteRoot>,
@@ -62,10 +61,6 @@ pub fn load_remote_roots(
         ssh: std::path::PathBuf::from("ssh"),
         ram,
     };
-    // Before the queue runs, and before a job could mount a second disk on the same folder.
-    if let Some(ram) = &setup.ram {
-        ram.remove_leftover();
-    }
     setup.empty_staging();
     ctx.remote
         .set(setup)
@@ -125,6 +120,12 @@ pub fn load_preset_import(ctx: &Ctx, file: &std::path::Path) -> Result<(), Strin
 /// `watcher::start` run — neither may be called while still holding `ctx.db`, mirroring the
 /// desktop block's own scoping.
 pub fn boot(ctx: &Arc<Ctx>) {
+    // A crash or a quit can leave a job's RAM disk mounted. Here and not in `load_remote_roots`:
+    // the port is ours by now, so the disk is not the one of a server that still runs.
+    if let Some(ram) = ctx.remote.get().and_then(|setup| setup.ram.as_ref()) {
+        ram.remove_leftover();
+    }
+
     let has_queued;
     let queue_paused;
     {
@@ -280,6 +281,12 @@ mod tests {
             let ctx = test_ctx(test_conn());
 
             load_remote_roots(&ctx, vec![], staging.clone(), Some(Box::new(disk.clone()))).unwrap();
+
+            assert!(
+                disk.calls().is_empty(),
+                "not before the port is bound: another server may be using it"
+            );
+            boot(&ctx);
 
             let want: &[&str] = if removed { &["remove /dev/disk7"] } else { &[] };
             assert_eq!(disk.calls(), want, "{left_at}");
