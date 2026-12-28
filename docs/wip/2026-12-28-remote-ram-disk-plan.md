@@ -53,4 +53,5 @@ disk. Both end done, and no disk is left.
 - Slice 2: done at 3be9620
 - Slice 3: done at a2a41b6
 - Slice 4: done at 400a68f
-- Slice 5: live run passed at 400a68f (a job that fits, one that fills its disk, a crash and restart); the screenshots of slice 4 are filed with the owner, because remote-guard refused the scratch server
+- Slice 5: done at 2907942, live run passed (a job that fits, one that fills its disk, a crash and restart); the screenshots of slice 4 are filed with the owner, because remote-guard refused the scratch server
+- Final review: BASE c8a407d, reviewed daa78a0, 5 slices, 1 checkpoints, 10 findings, 8 distinct, 7 fixed, 1 rejected, 0 deferred, 0 design-invalidating
