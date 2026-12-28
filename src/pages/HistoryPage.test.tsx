@@ -88,6 +88,7 @@ function makeSettings(badSourceAction: "trash" | "delete"): AppSettings {
     skip_by_source_media: true,
     watch_skip_marker: ".downloading",
     low_disk_min_gb: 0,
+    remote_ram_disk_gb: 0,
     bad_source_action: badSourceAction,
     update_mode: "automatic",
     history_show_duration: true,
