@@ -47,6 +47,7 @@ pub struct Settings {
     pub skip_by_source_media: bool,
     pub watch_skip_marker: String,
     pub low_disk_min_gb: f64,
+    pub remote_ram_disk_gb: f64,
     pub bad_source_action: String,
     pub update_mode: String,
     pub history_show_duration: bool,

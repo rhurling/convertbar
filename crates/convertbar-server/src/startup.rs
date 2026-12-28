@@ -58,6 +58,7 @@ pub fn load_remote_roots(
         roots,
         staging,
         ssh: std::path::PathBuf::from("ssh"),
+        ram: None,
     };
     setup.empty_staging();
     ctx.remote

@@ -53,6 +53,7 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "skip_by_source_media",
     "watch_skip_marker",
     "low_disk_min_gb",
+    "remote_ram_disk_gb",
     "bad_source_action",
     "update_mode",
     "history_show_duration",
@@ -66,6 +67,16 @@ pub const ALLOWED_KEYS: &[&str] = &[
     "hook_path_map",
     "hook_timeout_seconds",
 ];
+
+/// The RAM disk size in GB. Anything that is no number, or under 0, is 0 (off).
+pub fn normalize_ram_disk_gb(value: &str) -> f64 {
+    value
+        .trim()
+        .parse()
+        .ok()
+        .filter(|gb: &f64| gb.is_finite() && *gb > 0.0)
+        .unwrap_or(0.0)
+}
 
 /// Coerce a stored `bad_source_action` to a known value. Anything other than an exact
 /// "delete" reads as "trash": a corrupted, empty, or future value must never silently
@@ -144,6 +155,7 @@ pub fn get_settings(ctx: &Ctx) -> Result<Settings, String> {
     let mut skip_by_source_media = false;
     let mut watch_skip_marker = String::new();
     let mut low_disk_min_gb: f64 = 0.0;
+    let mut remote_ram_disk_gb: f64 = 0.0;
     let mut bad_source_action = String::from("trash");
     // Stored raw: the coercion of an unknown value to Automatic is desktop-updater policy and
     // lives in the shell (`commands::settings::get_settings`), like `launch_at_login`.
@@ -186,6 +198,7 @@ pub fn get_settings(ctx: &Ctx) -> Result<Settings, String> {
             "skip_by_source_media" => skip_by_source_media = value == "true",
             "watch_skip_marker" => watch_skip_marker = value,
             "low_disk_min_gb" => low_disk_min_gb = value.parse().unwrap_or(0.0),
+            "remote_ram_disk_gb" => remote_ram_disk_gb = normalize_ram_disk_gb(&value),
             "bad_source_action" => {
                 bad_source_action = normalize_bad_source_action(&value).to_string()
             }
@@ -225,6 +238,7 @@ pub fn get_settings(ctx: &Ctx) -> Result<Settings, String> {
         skip_by_source_media,
         watch_skip_marker,
         low_disk_min_gb,
+        remote_ram_disk_gb,
         bad_source_action,
         update_mode,
         history_show_duration,
